@@ -30,11 +30,11 @@ ConfigVault stores feature flags and configs as **immutable versions** (`v1`, `v
 
 ```mermaid
 flowchart LR
-    C[Client / SDK] -->|REST| API[main.py<br/>FastAPI]
-    API --> EV[evaluator.py<br/>rules + SHA-256 buckets]
-    API --> VS[versions.py<br/>versions · diffs · rollback · pandas]
-    VS --> DB[(db.py<br/>SQLite WAL<br/>immutable triggers)]
-    EV -. reads current version .-> VS
+    C["Client / SDK"] -->|REST| API["main.py - FastAPI"]
+    API --> EV["evaluator.py - rules and SHA-256 buckets"]
+    API --> VS["versions.py - versions, diffs, rollback, pandas"]
+    VS --> DB[("db.py - SQLite WAL with immutable triggers")]
+    EV -.->|reads current version| VS
 ```
 
 | Module | Responsibility |
