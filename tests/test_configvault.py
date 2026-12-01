@@ -1,10 +1,15 @@
-"""ConfigVault test suite. Phase 1: evaluator."""
+"""ConfigVault test suite. Phase 1: evaluator. Phase 2: versions."""
 
 from __future__ import annotations
 
-import pytest
-from pydantic import ValidationError
+import sqlite3
 
+import pytest
+import pytest_asyncio
+from pydantic import ValidationError
+from sqlalchemy import text
+
+from configvault.db import init_db, make_engine, make_sessionmaker
 from configvault.evaluator import (
     Condition,
     Environment,
@@ -17,6 +22,16 @@ from configvault.evaluator import (
     compute_bucket,
     evaluate,
     in_rollout,
+)
+from configvault.versions import (
+    ConfigExistsError,
+    ConfigNotFoundError,
+    KeyMismatchError,
+    NoChangeError,
+    VersionConflictError,
+    VersionNotFoundError,
+    VersionStore,
+    diff,
 )
 
 
@@ -168,3 +183,150 @@ def test_validation_rejects_bad_input():
         FlagDefinition(key="bad key!")
     with pytest.raises(ValidationError):
         EvaluationContext(environment="qa")
+
+
+# =========================================================================== #
+# Phase 2: versions, diffs, rollbacks, audit analytics
+# =========================================================================== #
+@pytest_asyncio.fixture
+async def store(tmp_path):
+    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path / 'test.db'}")
+    await init_db(engine)
+    yield VersionStore(make_sessionmaker(engine))
+    await engine.dispose()
+
+
+def make_flag(pct: float = 10, key: str = "new_checkout", **extra) -> FlagDefinition:
+    return FlagDefinition(
+        key=key,
+        default=False,
+        environments={"prod": EnvironmentConfig(rollout_percentage=pct, **extra)},
+    )
+
+
+async def test_sqlite_runs_in_wal_mode(store):
+    async with store._sm() as s:
+        assert (await s.execute(text("PRAGMA journal_mode"))).scalar() == "wal"
+
+
+async def test_create_starts_at_v1_and_rejects_duplicates(store):
+    v1 = await store.create(make_flag(), actor="alice", comment="initial")
+    assert (v1.version, v1.label, v1.action, v1.actor) == (1, "v1", "create", "alice")
+    assert len(v1.checksum) == 64
+    with pytest.raises(ConfigExistsError):
+        await store.create(make_flag(), actor="bob")
+
+
+async def test_update_appends_version_with_structured_diff(store):
+    await store.create(make_flag(10), actor="alice")
+    v2 = await store.update("new_checkout", make_flag(25, allow_users=["vip"]), actor="bob")
+    assert v2.version == 2
+    changes = {c.path: c for c in v2.changes}
+    assert changes["environments.prod.rollout_percentage"].old == 10
+    assert changes["environments.prod.rollout_percentage"].new == 25
+    assert changes["environments.prod.allow_users"].new == ["vip"]
+    assert all(c.op == "changed" for c in v2.changes)
+
+
+async def test_old_versions_are_immutable(store, tmp_path):
+    await store.create(make_flag(10), actor="alice")
+    await store.update("new_checkout", make_flag(50), actor="bob")
+    v1 = await store.get_version("new_checkout", 1)
+    assert v1.config.environments["prod"].rollout_percentage == 10
+
+    conn = sqlite3.connect(tmp_path / "test.db")
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        conn.execute("UPDATE config_versions SET actor='mallory' WHERE version=1")
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        conn.execute("DELETE FROM config_versions")
+    conn.close()
+
+
+async def test_noop_update_and_key_mismatch_are_rejected(store):
+    await store.create(make_flag(10), actor="alice")
+    with pytest.raises(NoChangeError):
+        await store.update("new_checkout", make_flag(10), actor="bob")
+    with pytest.raises(KeyMismatchError):
+        await store.update("new_checkout", make_flag(10, key="other"), actor="bob")
+    with pytest.raises(ConfigNotFoundError):
+        await store.update("missing", make_flag(10, key="missing"), actor="bob")
+
+
+async def test_optimistic_concurrency_with_expected_version(store):
+    await store.create(make_flag(10), actor="alice")
+    await store.update("new_checkout", make_flag(20), actor="bob", expected_version=1)
+    with pytest.raises(VersionConflictError):
+        await store.update("new_checkout", make_flag(30), actor="carol", expected_version=1)
+
+
+async def test_rollback_is_non_destructive(store):
+    await store.create(make_flag(10), actor="alice")
+    await store.update("new_checkout", make_flag(50), actor="bob")
+    await store.update("new_checkout", make_flag(100), actor="bob")
+
+    v4 = await store.rollback("new_checkout", 1, actor="oncall")
+    assert (v4.version, v4.action, v4.rolled_back_to) == (4, "rollback", 1)
+    assert v4.comment == "rollback to v1"
+    assert v4.config == (await store.get_version("new_checkout", 1)).config
+    assert v4.changes[0].old == 100 and v4.changes[0].new == 10
+
+    history = await store.history("new_checkout")
+    assert [h.label for h in history] == ["v1", "v2", "v3", "v4"]
+    assert (await store.get_current("new_checkout")).version == 4
+
+
+async def test_rollback_errors(store):
+    await store.create(make_flag(10), actor="alice")
+    with pytest.raises(NoChangeError):  # v1 is already current
+        await store.rollback("new_checkout", 1, actor="oncall")
+    with pytest.raises(VersionNotFoundError):
+        await store.rollback("new_checkout", 9, actor="oncall")
+
+
+async def test_compare_arbitrary_versions(store):
+    await store.create(make_flag(10), actor="a")
+    await store.update("new_checkout", make_flag(20), actor="a")
+    await store.update("new_checkout", make_flag(20, block_users=["x"]), actor="a")
+    paths = {c.path for c in await store.compare("new_checkout", 1, 3)}
+    assert paths == {"environments.prod.rollout_percentage", "environments.prod.block_users"}
+
+
+def test_diff_handles_added_removed_and_nested():
+    old = {"a": 1, "b": {"c": 2, "d": 3}}
+    new = {"a": 1, "b": {"c": 5}, "e": [1]}
+    got = {(c.path, c.op) for c in diff(old, new)}
+    assert got == {("b.c", "changed"), ("b.d", "removed"), ("e", "added")}
+    assert diff(old, old) == []
+
+
+async def test_audit_summary_aggregates_versions_and_evaluations(store):
+    await store.create(make_flag(10), actor="alice")
+    await store.update("new_checkout", make_flag(50), actor="bob")
+    await store.rollback("new_checkout", 1, actor="oncall")
+    await store.create(make_flag(5, key="dark_mode"), actor="alice")
+
+    f = (await store.get_current("new_checkout")).config
+    for i in range(200):
+        c = ctx(user=f"user-{i}")
+        await store.log_evaluation(evaluate(f, c), 3, c.user_id, None)
+
+    s = await store.audit_summary()
+    v = s["versions"]
+    assert (v["total_versions"], v["total_configs"]) == (4, 2)
+    assert v["by_action"] == {"create": 2, "update": 1, "rollback": 1}
+    assert v["by_actor"]["alice"] == 2
+    top = {row["key"]: row for row in v["per_config"]}
+    assert top["new_checkout"]["rollbacks"] == 1 and top["new_checkout"]["latest_version"] == 3
+    assert v["top_changed_fields"][0] == {
+        "path": "environments.prod.rollout_percentage", "count": 2
+    }
+
+    e = s["evaluations"]
+    assert e["total"] == 200
+    assert set(e["by_reason"]) <= {"ROLLOUT", "DEFAULT"}
+    assert 0.03 < e["per_flag"][0]["on_rate"] < 0.2  # ~10% rollout
+
+
+async def test_audit_summary_empty_store(store):
+    s = await store.audit_summary()
+    assert s["versions"]["total_versions"] == 0 and s["evaluations"]["total"] == 0
