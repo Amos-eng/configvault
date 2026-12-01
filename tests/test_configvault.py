@@ -1,9 +1,10 @@
-"""ConfigVault test suite. Phase 1: evaluator. Phase 2: versions."""
+"""ConfigVault test suite. Phase 1: evaluator. Phase 2: versions. Phase 3: API."""
 
 from __future__ import annotations
 
 import sqlite3
 
+import httpx
 import pytest
 import pytest_asyncio
 from pydantic import ValidationError
@@ -23,6 +24,7 @@ from configvault.evaluator import (
     evaluate,
     in_rollout,
 )
+from configvault.main import create_app
 from configvault.versions import (
     ConfigExistsError,
     ConfigNotFoundError,
@@ -330,3 +332,159 @@ async def test_audit_summary_aggregates_versions_and_evaluations(store):
 async def test_audit_summary_empty_store(store):
     s = await store.audit_summary()
     assert s["versions"]["total_versions"] == 0 and s["evaluations"]["total"] == 0
+
+
+# =========================================================================== #
+# Phase 3: REST API
+# =========================================================================== #
+@pytest_asyncio.fixture
+async def client(tmp_path):
+    app = create_app(f"sqlite+aiosqlite:///{tmp_path / 'api.db'}")
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            yield c
+
+
+def flag_body(pct: float = 10, key: str = "new_checkout", **extra) -> dict:
+    return {
+        "key": key,
+        "default": False,
+        "environments": {"prod": {"rollout_percentage": pct, **extra}},
+    }
+
+
+async def test_api_health(client):
+    assert (await client.get("/health")).json() == {"status": "ok"}
+
+
+async def test_api_create_get_and_duplicate(client):
+    r = await client.post("/configs", json={"config": flag_body(), "actor": "alice"})
+    assert r.status_code == 201
+    assert (r.json()["label"], r.json()["actor"]) == ("v1", "alice")
+
+    r = await client.get("/configs/new_checkout")
+    assert r.status_code == 200 and r.json()["version"] == 1
+
+    r = await client.post("/configs", json={"config": flag_body(), "actor": "bob"})
+    assert r.status_code == 409 and r.json()["error"] == "ConfigExistsError"
+
+
+async def test_api_validation_errors(client):
+    r = await client.post("/configs", json={"config": flag_body(pct=150), "actor": "a"})
+    assert r.status_code == 422
+    r = await client.post("/configs", json={"config": flag_body(), "actor": ""})
+    assert r.status_code == 422
+    assert (await client.get("/configs/nope")).status_code == 404
+
+
+async def test_api_update_diff_conflict_and_mismatch(client):
+    await client.post("/configs", json={"config": flag_body(10), "actor": "alice"})
+    r = await client.put("/configs/new_checkout", json={
+        "config": flag_body(40), "actor": "bob", "comment": "ramp", "expected_version": 1,
+    })
+    assert r.status_code == 200
+    body = r.json()
+    assert body["version"] == 2
+    assert body["changes"] == [{
+        "path": "environments.prod.rollout_percentage", "op": "changed", "old": 10, "new": 40,
+    }]
+
+    stale = await client.put("/configs/new_checkout", json={
+        "config": flag_body(60), "actor": "carol", "expected_version": 1,
+    })
+    assert stale.status_code == 409 and stale.json()["error"] == "VersionConflictError"
+
+    noop = await client.put("/configs/new_checkout", json={"config": flag_body(40), "actor": "x"})
+    assert noop.status_code == 409 and noop.json()["error"] == "NoChangeError"
+
+    mismatch = await client.put(
+        "/configs/new_checkout", json={"config": flag_body(5, key="other"), "actor": "x"}
+    )
+    assert mismatch.status_code == 422
+
+
+async def test_api_rollback_history_and_diff(client):
+    await client.post("/configs", json={"config": flag_body(10), "actor": "alice"})
+    await client.put("/configs/new_checkout", json={"config": flag_body(50), "actor": "bob"})
+    await client.put("/configs/new_checkout", json={"config": flag_body(100), "actor": "bob"})
+
+    r = await client.post(
+        "/configs/new_checkout/rollback", json={"target_version": 1, "actor": "oncall"}
+    )
+    assert r.status_code == 201
+    assert (r.json()["version"], r.json()["action"], r.json()["rolled_back_to"]) == (
+        4, "rollback", 1
+    )
+
+    hist = (await client.get("/configs/new_checkout/history")).json()
+    assert [h["label"] for h in hist] == ["v1", "v2", "v3", "v4"]
+    assert hist[0]["config"] == hist[3]["config"]
+
+    v2 = await client.get("/configs/new_checkout/versions/2")
+    assert v2.json()["config"]["environments"]["prod"]["rollout_percentage"] == 50
+
+    d = (await client.get("/configs/new_checkout/diff", params={"from": 2, "to": 3})).json()
+    assert d[0]["old"] == 50 and d[0]["new"] == 100
+
+    r = await client.post(
+        "/configs/new_checkout/rollback", json={"target_version": 99, "actor": "oncall"}
+    )
+    assert r.status_code == 404
+    assert (await client.get("/configs/missing/history")).status_code == 404
+
+
+async def test_api_evaluate_is_deterministic_and_reports_missing(client):
+    await client.post("/configs", json={
+        "config": flag_body(30, allow_users=["vip"], block_users=["banned"]), "actor": "a",
+    })
+    req = {"environment": "prod", "user_id": "user-7", "keys": ["new_checkout", "ghost"]}
+    first = (await client.post("/evaluate", json=req)).json()
+    again = (await client.post("/evaluate", json=req)).json()
+    assert first == again
+    assert first["missing"] == ["ghost"]
+    res = first["results"][0]
+    assert res["version"] == 1 and res["bucket"] == compute_bucket("new_checkout", "user-7")
+
+    vip = (await client.post("/evaluate", json={**req, "user_id": "vip"})).json()
+    assert vip["results"][0]["reason"] == "ALLOWLIST"
+    banned = (await client.post("/evaluate", json={**req, "user_id": "banned"})).json()
+    assert banned["results"][0]["reason"] == "BLOCKLIST"
+
+    bad = await client.post("/evaluate", json={**req, "environment": "qa"})
+    assert bad.status_code == 422
+
+
+async def test_api_evaluate_uses_latest_version_after_rollback(client):
+    await client.post("/configs", json={"config": flag_body(0), "actor": "a"})
+    await client.put("/configs/new_checkout", json={"config": flag_body(100), "actor": "a"})
+    req = {"environment": "prod", "user_id": "u1", "keys": ["new_checkout"]}
+    assert (await client.post("/evaluate", json=req)).json()["results"][0]["value"] is True
+
+    await client.post("/configs/new_checkout/rollback", json={"target_version": 1, "actor": "a"})
+    res = (await client.post("/evaluate", json=req)).json()["results"][0]
+    assert (res["value"], res["version"]) == (False, 3)
+
+
+async def test_api_audit_summary(client):
+    await client.post("/configs", json={"config": flag_body(20), "actor": "alice"})
+    await client.put("/configs/new_checkout", json={"config": flag_body(40), "actor": "bob"})
+    await client.post("/configs/new_checkout/rollback", json={"target_version": 1, "actor": "bob"})
+    for i in range(100):
+        await client.post(
+            "/evaluate", json={"environment": "prod", "user_id": f"u{i}", "keys": ["new_checkout"]}
+        )
+    await client.post(  # log=false is not recorded
+        "/evaluate", json={"environment": "prod", "user_id": "x", "keys": ["new_checkout"],
+                           "log": False},
+    )
+
+    s = (await client.get("/audit/summary")).json()
+    assert s["versions"]["by_action"] == {"create": 1, "update": 1, "rollback": 1}
+    assert s["versions"]["by_actor"] == {"bob": 2, "alice": 1}
+    assert s["evaluations"]["total"] == 100
+    assert s["evaluations"]["per_flag"][0]["unique_users"] == 100
+
+    future = (await client.get("/audit/summary", params={"since": "2999-01-01T00:00:00Z"})).json()
+    assert future["versions"]["total_versions"] == 0
+    assert future["evaluations"]["total"] == 0
